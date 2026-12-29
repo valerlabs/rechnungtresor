@@ -12,7 +12,7 @@ Lokale Offline-Desktop-Software (Windows 10/11 & macOS) für die deutsche B2B-E-
 
 - **Windows 10/11 Portable `.exe` (kein Python erforderlich)**:
   https://github.com/valerlabs/rechnungtresor/releases/download/v1.0.3/RechnungTresor_Win64_v1.0.3.exe
-  - SHA-256: `4a67f26b691144a5447a88daf95283d03f27dca5d9fec56fc5630f5925d1ba14`
+  - SHA-256: `d39f31970e266e275a1e3913d048cb4686bff4230fdadf7410a712b8af82457d`
   - Hinweis zu Windows SmartScreen (Erstveröffentlichung ohne kostenpflichtiges EV-Zertifikat): Klicken Sie im blauen Dialog auf **„Weitere Informationen“ -> „Trotzdem ausführen“**, oder prüfen Sie den offenen Quelltext in `rechnungtresor_core.py` bzw. starten Sie das portable ZIP-Paket direkt.
 - **macOS 13+ / Linux / Prüfbare Quell-ZIP (`35 KB`)**:
   https://github.com/valerlabs/rechnungtresor/releases/download/v1.0.3/rechnungtresor-demo-v1.0.3.zip
