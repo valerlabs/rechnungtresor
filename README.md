@@ -8,14 +8,14 @@ Lokale Offline-Desktop-Software (Windows 10/11 & macOS) für die deutsche B2B-E-
 - **Offiziell geprüft mit Mustang-CLI 2.27.0**: Alle drei Referenzprofile (`ZUGFeRD_DEMO`, `ZUGFeRD_PRO`, `XRechnung_3.0`) erreichen `valid=true, rc=0, errors=0`.
 - **Kein Abo (`49 EUR` einmalig für Pro)**: Offline-Lizenzschlüssel schaltet die wasserzeichenfreie Ausgabe in 1 Sekunde frei.
 
-## Direkt-Download (v1.0.1 — Windows 64-Bit ohne Python)
+## Direkt-Download (v1.0.2 — Windows 64-Bit ohne Python)
 
 - **Windows 10/11 Portable `.exe` (kein Python erforderlich)**:
-  https://github.com/valerlabs/rechnungtresor/releases/download/v1.0.1/RechnungTresor_Win64_v1.0.1.exe
-  - SHA-256: `44c59cde8e50594fdab4b9b82f1c03bbdf53df33afe1f477fbacf612e4431eae`
+  https://github.com/valerlabs/rechnungtresor/releases/download/v1.0.2/RechnungTresor_Win64_v1.0.2.exe
+  - SHA-256: `d06b521c84b8c2e53d7576e94f5b8076d108efa3bd9f95ec44fc8aeb1ff7dbaf`
   - Hinweis zu Windows SmartScreen (Erstveröffentlichung ohne kostenpflichtiges EV-Zertifikat): Klicken Sie im blauen Dialog auf **„Weitere Informationen“ -> „Trotzdem ausführen“**, oder prüfen Sie den offenen Quelltext in `rechnungtresor_core.py` bzw. starten Sie das portable ZIP-Paket direkt.
-- **macOS 13+ / Linux / Prüfbare Quell-ZIP (`28 KB`)**:
-  https://github.com/valerlabs/rechnungtresor/releases/download/v1.0.1/rechnungtresor-demo-v1.0.zip
+- **macOS 13+ / Linux / Prüfbare Quell-ZIP (`31 KB`)**:
+  https://github.com/valerlabs/rechnungtresor/releases/download/v1.0.2/rechnungtresor-demo-v1.0.2.zip
 - **Verifizierte Referenzdateien (Mustang-CLI 2.27.0, 0 Fehler)**:
   - `demo_zugferd_23.pdf`
   - `pro_xrechnung_30.xml`

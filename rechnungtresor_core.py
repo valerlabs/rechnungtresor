@@ -2172,7 +2172,7 @@ _WEB_UI_HTML = """<!DOCTYPE html>
           '<option value="7.00"' + (d.vat_rate === "7.00" ? " selected" : "") + '>7 %</option>' +
           '<option value="0.00"' + (d.vat_rate === "0.00" ? " selected" : "") + '>0 %</option>' +
         '</select></td>' +
-        '<td><button class="btn btn-ghost" type="button" style="padding:5px 10px;" onclick="this.closest(\'tr\').remove()">&times;</button></td>';
+        '<td><button class="btn btn-ghost" type="button" style="padding:5px 10px;" onclick="this.parentElement.parentElement.remove()">&times;</button></td>';
       document.getElementById("lines-body").appendChild(tr);
     }
 
