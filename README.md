@@ -37,7 +37,7 @@ python launch_rechnungtresor.py --self-test
 
 ## Technische Dokumentation & Leitfäden
 
-- Online-Installations- und Nutzungsanleitung (DE/EN): https://rechnung-valerlabs.vercel.app/guide.html
+- Online-Installations- und Nutzungsanleitung (DE/EN): https://rechnung.valerlabs.com/guide.html
 - Technik-Praxisleitfaden (DE): [ZUGFeRD 2.3 PDF/A-3b & Mustang-CLI 2.27.0 Fehlerquellen in der Praxis](docs/zugferd-23-pdfa3b-mustang-cli-praxis.de.md)
 
 ## Lizenzmodell
@@ -45,5 +45,5 @@ python launch_rechnungtresor.py --self-test
 - **Free Viewer & Demo (`0 EUR`)**: Dauerhaft kostenloses Einlesen & Prüfen eingehender E-Rechnungen; Test-Ausstellung eigener E-Rechnungen mit sichtbarem `MUSTER / DEMO`-Wasserzeichen.
 - **Pro Einzellizenz (`49 EUR` einmalig, kein Abo)**: Schaltet die wasserzeichenfreie produktive ZUGFeRD-2.3- und XRechnung-3.0-Ausgabe dauerhaft lokal frei.
 
-Website: https://rechnung-valerlabs.vercel.app/
+Website: https://rechnung.valerlabs.com/
 Kontakt & Firmenrechnungen: work@valerlabs.com
