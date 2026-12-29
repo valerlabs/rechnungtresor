@@ -32,7 +32,7 @@ python launch_rechnungtresor.py
 Selftest ohne Browser-Fenster (CI / Prüfscript):
 
 ```bash
-python launch_rechnungtresor.py --selftest
+python launch_rechnungtresor.py --self-test
 ```
 
 ## Technische Dokumentation & Leitfäden
