@@ -31,16 +31,22 @@ import json
 import os
 from pathlib import Path
 import re
+import secrets
 import shutil
 import struct
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 import xml.etree.ElementTree as ET
 import zipfile
 
+from cryptography.exceptions import InvalidSignature
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 import fitz  # PyMuPDF
+from lxml import etree as LET
 import pikepdf
 import facturx
 
@@ -57,8 +63,12 @@ from drafthorse.models.tradelines import LineItem
 # ==============================================================================
 
 APP_NAME = "RechnungTresor by Valer Labs"
-APP_VERSION = "1.0.0"
-DEFAULT_LICENSE_SALT = "VL-RT-2027-OFFLINE"
+_MUSTANG_SEM = threading.Semaphore(2)
+APP_VERSION = "1.0.3"
+
+# Asymmetric Ed25519 public key ONLY (32 bytes). Signing private key never leaves the issuer machine.
+_LICENSE_ED25519_PUB_B64 = "J1GDAeWQwYv8SH4STvr/pd00GWC+dsV99z4IFFi0Mao="
+_LICENSE_VERIFY_PUB = Ed25519PublicKey.from_public_bytes(base64.b64decode(_LICENSE_ED25519_PUB_B64))
 
 GUIDELINE_ZUGFERD_EN16931 = "urn:cen.eu:en16931:2017"
 GUIDELINE_XRECHNUNG_3_0 = "urn:cen.eu:en16931:2017#compliant#urn:xeinkauf.de:kosit:xrechnung_3.0"
@@ -68,6 +78,16 @@ DEMO_WATERMARK_TEXT = "MUSTER / DEMO - UNLIZENZIERT (RechnungTresor)"
 
 CENT = Decimal("0.01")
 QTY_QUANT = Decimal("0.0001")
+PRICE_QUANT = Decimal("0.0001")
+
+VALID_ZERO_VAT_CATS = {"E", "AE", "K", "G", "Z"}
+DEFAULT_EXEMPTION_REASONS: Dict[str, str] = {
+    "E": "Kein Ausweis von Umsatzsteuer, da Kleinunternehmer gemäß § 19 UStG (bzw. steuerfreie Leistung nach § 4 UStG).",
+    "AE": "Steuerschuldnerschaft des Leistungsempfängers (Reverse Charge gemäß § 13b UStG).",
+    "K": "Steuerfreie innergemeinschaftliche Lieferung (§ 4 Nr. 1b UStG).",
+    "G": "Steuerfreie Ausfuhrlieferung (§ 4 Nr. 1a UStG).",
+    "Z": "",
+}
 
 # Map common German unit abbreviations to UN/ECE Recommendation 20 codes
 UNIT_CODE_MAP: Dict[str, str] = {
@@ -93,7 +113,7 @@ UNIT_CODE_MAP: Dict[str, str] = {
 }
 
 UNIT_DISPLAY_LABELS: Dict[str, str] = {
-    "C62": "Einh.",
+    "C62": "Stk.",
     "H87": "Stk.",
     "HUR": "Std.",
     "DAY": "Tag(e)",
@@ -105,39 +125,16 @@ UNIT_DISPLAY_LABELS: Dict[str, str] = {
 
 
 # ==============================================================================
-# 1. DETERMINISTIC OFFLINE LICENSE VERIFICATION (100% OFFLINE)
+# 1. ASYMMETRIC ED25519 OFFLINE LICENSE VERIFICATION (PUBLIC KEY ONLY, 0 NETWORK)
 # ==============================================================================
 
-_LICENSE_PATTERN = re.compile(r"^RT27-([A-Z0-9]{4})-([A-Z0-9]{4})-([0-9A-F]{4})$")
+_LICENSE_PATTERN = re.compile(r"^RT27-([A-Z0-9]{4,16})-([A-Z2-7]{103,104})$")
 
 
-def generate_license_key(
-    segment_a: str = "PRO1",
-    segment_b: str = "2027",
-    secret_salt: str = DEFAULT_LICENSE_SALT,
-) -> str:
+def verify_license_key(key: str) -> bool:
     """
-    Generate a deterministic offline license key in format RT27-XXXX-XXXX-CCCC,
-    where CCCC is the first 4 uppercase hex digits of HMAC-SHA256(secret_salt, prefix).
-    """
-    seg1 = re.sub(r"[^A-Z0-9]", "", str(segment_a).upper()).ljust(4, "0")[:4]
-    seg2 = re.sub(r"[^A-Z0-9]", "", str(segment_b).upper()).ljust(4, "0")[:4]
-    prefix = f"RT27-{seg1}-{seg2}"
-    digest = hmac.new(
-        secret_salt.encode("utf-8"),
-        prefix.encode("utf-8"),
-        hashlib.sha256,
-    ).hexdigest()[:4].upper()
-    return f"{prefix}-{digest}"
-
-
-def verify_license_key(
-    key: str,
-    secret_salt: str = DEFAULT_LICENSE_SALT,
-) -> bool:
-    """
-    Verify a RechnungTresor offline perpetual license key (RT27-XXXX-XXXX-CCCC).
-    100% deterministic, constant-time HMAC-SHA256 verification, zero network calls.
+    Verify an asymmetric Ed25519 offline perpetual license key (RT27-<PAYLOAD>-<SIG_B32>).
+    100% offline verification using embedded public key only; private signing key is never distributed.
     """
     if not isinstance(key, str) or not key.strip():
         return False
@@ -146,14 +143,17 @@ def verify_license_key(
     if not match:
         return False
 
-    seg1, seg2, provided_mac = match.group(1), match.group(2), match.group(3)
-    prefix = f"RT27-{seg1}-{seg2}"
-    expected_mac = hmac.new(
-        secret_salt.encode("utf-8"),
-        prefix.encode("utf-8"),
-        hashlib.sha256,
-    ).hexdigest()[:4].upper()
-    return hmac.compare_digest(provided_mac, expected_mac)
+    payload_b = match.group(1).encode("ascii")
+    sig_b32 = match.group(2)
+    pad = "=" * ((8 - len(sig_b32) % 8) % 8)
+    try:
+        sig = base64.b32decode(sig_b32 + pad)
+        if len(sig) != 64:
+            return False
+        _LICENSE_VERIFY_PUB.verify(sig, payload_b)
+        return True
+    except (InvalidSignature, ValueError, Exception):
+        return False
 
 
 def compute_leitweg_id(coarse: str = "991", fine: str = "00000") -> str:
@@ -248,6 +248,8 @@ class InvoiceLine:
     quantity: Decimal
     unit_price_net: Decimal
     vat_rate: Decimal = Decimal("19.00")
+    tax_category: str = ""
+    exemption_reason: str = ""
     unit_code: str = "C62"
     unit_label: str = ""
     description: str = ""
@@ -255,8 +257,10 @@ class InvoiceLine:
 
     def __post_init__(self) -> None:
         self.quantity = _to_decimal(self.quantity, QTY_QUANT)
-        self.unit_price_net = _to_decimal(self.unit_price_net, CENT)
+        self.unit_price_net = _to_decimal(self.unit_price_net, PRICE_QUANT)
         self.vat_rate = _to_decimal(self.vat_rate, CENT)
+        self.tax_category = str(self.tax_category or "").strip().upper()
+        self.exemption_reason = str(self.exemption_reason or "").strip()
         self.unit_code = _normalize_unit_code(self.unit_code)
         if not self.unit_label:
             self.unit_label = UNIT_DISPLAY_LABELS.get(self.unit_code, self.unit_code)
@@ -267,15 +271,19 @@ class InvoiceLine:
 
     @property
     def tax_category_code(self) -> str:
-        return "Z" if self.vat_rate == Decimal("0.00") else "S"
+        if self.vat_rate == Decimal("0.00"):
+            return self.tax_category if self.tax_category in VALID_ZERO_VAT_CATS else "E"
+        return "S"
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "InvoiceLine":
         return cls(
             name=str(data.get("name", "")).strip(),
-            quantity=_to_decimal(data.get("quantity", "1")),
-            unit_price_net=_to_decimal(data.get("unit_price_net", "0")),
-            vat_rate=_to_decimal(data.get("vat_rate", "19.00")),
+            quantity=_to_decimal(data.get("quantity", "1"), QTY_QUANT),
+            unit_price_net=_to_decimal(data.get("unit_price_net", "0"), PRICE_QUANT),
+            vat_rate=_to_decimal(data.get("vat_rate", "19.00"), CENT),
+            tax_category=str(data.get("tax_category", "")).strip().upper(),
+            exemption_reason=str(data.get("exemption_reason", "")).strip(),
             unit_code=str(data.get("unit_code", "C62")),
             unit_label=str(data.get("unit_label", "")).strip(),
             description=str(data.get("description", "")).strip(),
@@ -355,6 +363,7 @@ def calculate_invoice_totals(invoice: InvoiceData) -> Dict[str, Any]:
         raise ValueError("Invoice must contain at least one line item (BR-16).")
 
     tax_buckets: Dict[Tuple[str, Decimal], Decimal] = {}
+    tax_reasons: Dict[Tuple[str, Decimal], str] = {}
     line_total = Decimal("0.00")
 
     for ln in invoice.lines:
@@ -362,6 +371,8 @@ def calculate_invoice_totals(invoice: InvoiceData) -> Dict[str, Any]:
         line_total += l_net
         key = (ln.tax_category_code, ln.vat_rate)
         tax_buckets[key] = tax_buckets.get(key, Decimal("0.00")) + l_net
+        if ln.exemption_reason and key not in tax_reasons:
+            tax_reasons[key] = ln.exemption_reason
 
     line_total = line_total.quantize(CENT, rounding=ROUND_HALF_UP)
     tax_basis_total = line_total
@@ -379,6 +390,11 @@ def calculate_invoice_totals(invoice: InvoiceData) -> Dict[str, Any]:
                 "rate_percent": rate,
                 "basis_amount": basis_q,
                 "tax_amount": calc_tax,
+                "exemption_reason": (
+                    ""
+                    if cat_code == "Z"
+                    else tax_reasons.get((cat_code, rate), DEFAULT_EXEMPTION_REASONS.get(cat_code, ""))
+                ),
             }
         )
 
@@ -417,8 +433,8 @@ def _load_embedded_fonts() -> Tuple[fitz.Font, fitz.Font]:
         if os.path.isfile(reg_path) and os.path.isfile(bold_path):
             return fitz.Font(fontfile=reg_path), fitz.Font(fontfile=bold_path)
 
-    # Built-in PyMuPDF full-Unicode FiraGO TrueType font buffers (100% offline fallback)
-    for reg_code, bold_code in (("figo", "fibo"), ("helv", "hebo")):
+    # Built-in PyMuPDF full-Unicode FiraGO TrueType font buffers (zero unembedded Base-14 fonts)
+    for reg_code, bold_code in (("figo", "fibo"),):
         try:
             f_reg = fitz.Font(reg_code)
             f_bold = fitz.Font(bold_code)
@@ -933,15 +949,18 @@ def render_din5008_pdf(
         foot_left = f"{invoice.seller.name} · {invoice.seller.street}, {invoice.seller.postcode} {invoice.seller.city}"
         if invoice.seller.vat_id:
             foot_left += f" · USt-IdNr.: {invoice.seller.vat_id}"
+        elif invoice.seller.tax_number:
+            foot_left += f" · St.-Nr.: {invoice.seller.tax_number}"
         _draw_text(p, left_x, fy, foot_left, size=7.4, color=muted)
-        _draw_text(
-            p,
-            left_x,
-            fy + 3.8 * mm,
-            f"EN 16931 E-Rechnung erstellt mit {APP_NAME} (100% lokal & offline)",
-            size=7.2,
-            color=muted,
-        )
+        if demo_mode:
+            _draw_text(
+                p,
+                left_x,
+                fy + 3.8 * mm,
+                f"DEMO-Vorschau erstellt mit {APP_NAME} (100% lokal & offline)",
+                size=7.2,
+                color=muted,
+            )
         _draw_text(p, right_x, fy, f"Seite {idx_p} von {total_pages}", size=7.6, color=muted, align="right")
 
     # Apply diagonal DEMO watermark if unlicensed
@@ -1130,6 +1149,8 @@ def build_cii_xml(
     if hasattr(settlement, "payment_reference"):
         settlement.payment_reference = invoice.invoice_number
 
+    if is_xrechnung and not iban_clean:
+        raise ValueError("Für XRechnung 3.0.2 (BR-DE-23-a) ist eine gültige SEPA-IBAN erforderlich.")
     pm_type = "58" if iban_clean else "30"
     pm_container = settlement.payment_means
     if hasattr(pm_container, "add"):
@@ -1172,8 +1193,8 @@ def build_cii_xml(
         tt.basis_amount = tb["basis_amount"]
         tt.calculated_amount = tb["tax_amount"]
         tt.rate_applicable_percent = tb["rate_percent"]
-        if tb["category_code"] == "Z" and hasattr(tt, "exemption_reason"):
-            tt.exemption_reason = "Steuerfreie Lieferung / Leistung"
+        if tb["category_code"] in ("E", "AE", "K", "G") and hasattr(tt, "exemption_reason"):
+            tt.exemption_reason = tb.get("exemption_reason") or DEFAULT_EXEMPTION_REASONS[tb["category_code"]]
         settlement.trade_tax.add(tt)
 
     # Header Monetary Summation (BG-22, BR-CO-10 / 13 / 15 / 16)
@@ -1278,7 +1299,12 @@ def _combine_with_mustang_cli(
             "E",
             "--disable-file-logging",
         ]
-        proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        if not _MUSTANG_SEM.acquire(timeout=30):
+            raise RuntimeError("Mustang-CLI concurrency limit reached.")
+        try:
+            proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        finally:
+            _MUSTANG_SEM.release()
         if proc.returncode != 0 or not os.path.isfile(tmp_out):
             raise RuntimeError(
                 f"Mustang-CLI combine failed (rc={proc.returncode}): {proc.stdout}\n{proc.stderr}"
@@ -1297,14 +1323,13 @@ def generate_zugferd_pdf(
     combine_engine: str = "facturx",
     java_bin: Optional[str] = None,
     mustang_jar: Optional[str] = None,
-    secret_salt: str = DEFAULT_LICENSE_SALT,
 ) -> Dict[str, Any]:
     """
     Generate a complete ZUGFeRD 2.3 (EN 16931 / COMFORT) hybrid PDF/A-3b e-invoice.
     Applies diagonal DEMO watermark when license_key is absent/invalid; removes
-    watermark immediately when a valid offline RT27-XXXX-XXXX-CCCC key is supplied.
+    watermark immediately when a valid offline Ed25519 license key is supplied.
     """
-    licensed = verify_license_key(license_key, secret_salt=secret_salt)
+    licensed = verify_license_key(license_key)
     demo_mode = not licensed
 
     xml_bytes = build_cii_xml(invoice, profile="zugferd_en16931")
@@ -1736,7 +1761,12 @@ def inspect_einvoice(path: str) -> Dict[str, Any]:
     if xml_bytes.startswith(b"\xef\xbb\xbf"):
         xml_bytes = xml_bytes[3:]
 
-    root = ET.fromstring(xml_bytes)
+    # Strict XXE & Billion-Laughs hardened XML parser (reject DTD/ENTITY declarations outright + zero network/entity resolution)
+    if re.search(rb"<!(?:DOCTYPE|ENTITY)\b", xml_bytes, flags=re.IGNORECASE):
+        raise ValueError("Unsafe XML rejected: DTD/ENTITY declarations are not permitted in EN 16931 invoices.")
+    safe_parser = LET.XMLParser(resolve_entities=False, no_network=True, load_dtd=False, huge_tree=False)
+    _lxml_root = LET.fromstring(xml_bytes, parser=safe_parser)
+    root = ET.fromstring(LET.tostring(_lxml_root, encoding="utf-8"))
     root_local = _local_name(root.tag)
 
     if root_local == "CrossIndustryInvoice":
@@ -1900,26 +1930,30 @@ _WEB_UI_HTML = """<!DOCTYPE html>
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>RechnungTresor | Lokale E-Rechnung Werkbank (ZUGFeRD 2.3 &amp; XRechnung 3.0)</title>
+  <title>RechnungTresor | Lokale E-Rechnung Werkbank (ZUGFeRD 2.3 &amp; XRechnung 3.0.2)</title>
   <style>
     :root {
-      --bg: #F6F6F3;
-      --card: #FBFBF9;
-      --surface: #EDEDEA;
-      --ink: #171819;
-      --muted: #555759;
-      --navy: #1B364A;
-      --navy-hover: #122635;
-      --line: #D8D8D2;
-      --ok-bg: #E6F3EB;
-      --ok-ink: #14532D;
-      --warn-bg: #FCEEEB;
-      --warn-ink: #8E2418;
+      --bg: #0E1116;
+      --card: #151921;
+      --surface: #1B212B;
+      --input: #10141B;
+      --ink: #F2F3F0;
+      --muted: #9BA4B0;
+      --signal: #C94214;
+      --signal-hover: #B13810;
+      --signal-text: #F97343;
+      --line: #2A3240;
+      --ok-bg: #0E261A;
+      --ok-ink: #4ADE80;
+      --ok-line: #1E5A3A;
+      --warn-bg: #2B1412;
+      --warn-ink: #FCA5A5;
+      --warn-line: #7F231C;
     }
     * { box-sizing: border-box; }
     body {
       margin: 0;
-      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      font-family: "Segoe UI", system-ui, -apple-system, Roboto, sans-serif;
       background: var(--bg);
       color: var(--ink);
       font-size: 14px;
@@ -1928,96 +1962,179 @@ _WEB_UI_HTML = """<!DOCTYPE html>
     header {
       background: var(--card);
       border-bottom: 1px solid var(--line);
-      padding: 14px 24px;
+      padding: 16px 26px;
       display: flex;
       justify-content: space-between;
       align-items: center;
       flex-wrap: wrap;
       gap: 12px;
     }
-    .brand { font-size: 17px; font-weight: 700; color: var(--navy); }
+    .brand { font-size: 19px; font-weight: 700; color: var(--ink); letter-spacing: 0.02em; }
+    .brand-dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: var(--signal-text); margin-right: 8px; vertical-align: middle; }
     .sub { font-size: 12px; color: var(--muted); }
     .badge {
-      padding: 4px 10px;
-      border-radius: 4px;
+      padding: 6px 12px;
+      border-radius: 3px;
       font-size: 12px;
-      font-weight: 600;
+      font-weight: 700;
+      letter-spacing: 0.02em;
       border: 1px solid var(--line);
       background: var(--surface);
     }
-    .badge-ok { background: var(--ok-bg); color: var(--ok-ink); border-color: #B9DEC7; }
-    .badge-demo { background: var(--warn-bg); color: var(--warn-ink); border-color: #EABFB8; }
-    main { max-width: 1180px; margin: 24px auto; padding: 0 20px 48px; }
-    .tabs { display: flex; gap: 8px; margin-bottom: 18px; }
+    .badge-ok { background: var(--ok-bg); color: var(--ok-ink); border-color: var(--ok-line); }
+    .badge-demo { background: var(--warn-bg); color: var(--warn-ink); border-color: var(--warn-line); }
+    main { max-width: 1260px; margin: 22px auto; padding: 0 24px 48px; }
+    .tabs { display: flex; gap: 10px; margin-bottom: 18px; }
     .tab-btn {
-      padding: 10px 18px;
+      padding: 11px 20px;
       border: 1px solid var(--line);
-      background: var(--surface);
-      color: var(--ink);
+      background: var(--card);
+      color: var(--muted);
       font-weight: 600;
-      border-radius: 4px;
+      font-size: 14px;
+      border-radius: 3px;
       cursor: pointer;
     }
-    .tab-btn.active { background: var(--navy); color: #fff; border-color: var(--navy); }
+    .tab-btn.active { background: var(--signal); color: #fff; border-color: var(--signal); }
     .panel {
       background: var(--card);
       border: 1px solid var(--line);
-      border-radius: 4px;
-      padding: 20px;
-      margin-bottom: 18px;
+      border-radius: 3px;
+      padding: 20px 22px;
+      margin-bottom: 16px;
     }
-    h2 { margin: 0 0 14px; font-size: 16px; color: var(--navy); }
+    h2 { margin: 0 0 14px; font-size: 15px; font-weight: 700; letter-spacing: 0.02em; color: var(--ink); text-transform: uppercase; }
     .grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
     .grid-3 { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; }
-    .field { display: flex; flex-direction: column; gap: 4px; margin-bottom: 10px; }
+    .field { display: flex; flex-direction: column; gap: 5px; margin-bottom: 10px; }
     label { font-size: 12px; font-weight: 600; color: var(--muted); }
     input, select {
-      padding: 8px 10px;
+      padding: 9px 11px;
       border: 1px solid var(--line);
       border-radius: 3px;
       font-size: 13px;
-      background: #fff;
+      background: var(--input);
       color: var(--ink);
     }
+    input:focus, select:focus { outline: 2px solid var(--signal); border-color: var(--signal); }
     table { width: 100%; border-collapse: collapse; margin-top: 8px; }
-    th, td { border-bottom: 1px solid var(--line); padding: 8px 6px; text-align: left; font-size: 13px; }
-    th { background: var(--surface); font-size: 12px; color: var(--muted); }
+    th, td { border-bottom: 1px solid var(--line); padding: 9px 8px; text-align: left; font-size: 13px; }
+    th { background: var(--surface); font-size: 12px; color: var(--muted); font-weight: 600; }
     .btn {
       display: inline-flex;
       align-items: center;
       justify-content: center;
       padding: 10px 18px;
-      border-radius: 4px;
-      border: 1px solid var(--navy);
-      background: var(--navy);
+      border-radius: 3px;
+      border: 1px solid var(--signal);
+      background: var(--signal);
       color: #fff;
       font-weight: 600;
+      font-size: 13px;
       cursor: pointer;
     }
-    .btn:hover { background: var(--navy-hover); }
-    .btn-ghost { background: #fff; color: var(--ink); border-color: var(--line); }
+    .btn:hover { background: var(--signal-hover); }
+    .btn-ghost { background: var(--surface); color: var(--ink); border-color: var(--line); }
+    .btn-ghost:hover { border-color: var(--muted); background: #232A36; }
     .hidden { display: none !important; }
-    pre {
+    .file-hidden { position: absolute; width: 1px; height: 1px; opacity: 0; pointer-events: none; }
+    .file-pill {
+      padding: 9px 14px;
+      background: var(--input);
+      border: 1px solid var(--line);
+      border-radius: 3px;
+      font-family: Consolas, monospace;
+      font-size: 13px;
+      color: var(--muted);
+      min-width: 260px;
+    }
+    .status-toast {
+      padding: 12px 18px;
+      border-radius: 3px;
+      font-size: 15px;
+      font-weight: 700;
       background: var(--surface);
       border: 1px solid var(--line);
+      color: var(--muted);
+    }
+    .status-toast.ok {
+      background: var(--ok-bg);
+      border-color: var(--ok-line);
+      color: var(--ok-ink);
+    }
+    .inspect-card {
+      margin-top: 16px;
+      border: 1px solid var(--ok-line);
+      background: var(--surface);
+      border-radius: 3px;
+      overflow: hidden;
+    }
+    .inspect-banner {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      padding: 12px 18px;
+      background: var(--ok-bg);
+      border-bottom: 1px solid var(--ok-line);
+      color: var(--ok-ink);
+      font-weight: 700;
+      font-size: 14px;
+    }
+    .inspect-kpis {
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      gap: 1px;
+      background: var(--line);
+      border-bottom: 1px solid var(--line);
+    }
+    .inspect-kpi {
+      background: var(--card);
+      padding: 14px 16px;
+    }
+    .inspect-kpi-lbl { font-size: 11px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; margin-bottom: 4px; }
+    .inspect-kpi-val { font-size: 16px; font-weight: 700; color: var(--ink); font-family: Consolas, monospace; }
+    .inspect-kpi-val.accent { color: var(--ok-ink); }
+    .inspect-parties {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 16px;
+      padding: 16px 18px;
+    }
+    .inspect-party-box {
+      background: var(--input);
+      border: 1px solid var(--line);
+      padding: 12px 14px;
+      border-radius: 3px;
+    }
+    .inspect-party-title { font-size: 11px; color: var(--signal-text); text-transform: uppercase; letter-spacing: 0.05em; margin-bottom: 6px; font-weight: 700; }
+    .inspect-party-name { font-size: 15px; font-weight: 700; color: var(--ink); margin-bottom: 4px; }
+    .inspect-party-meta { font-size: 12px; color: var(--muted); font-family: Consolas, monospace; }
+    .inspect-lines-wrap { padding: 0 18px 16px; }
+    details.raw-json { padding: 10px 18px 14px; border-top: 1px solid var(--line); }
+    details.raw-json summary { cursor: pointer; font-size: 12px; color: var(--muted); }
+    pre {
+      background: var(--input);
+      border: 1px solid var(--line);
+      color: var(--muted);
       padding: 12px;
-      border-radius: 4px;
+      border-radius: 3px;
       overflow-x: auto;
       font-size: 12px;
+      margin-top: 10px;
     }
-    @media (max-width: 780px) { .grid-2, .grid-3 { grid-template-columns: 1fr; } }
+    @media (max-width: 780px) { .grid-2, .grid-3, .inspect-kpis, .inspect-parties { grid-template-columns: 1fr; } }
   </style>
 </head>
 <body>
   <header>
     <div>
-      <div class="brand">RechnungTresor <span class="sub">by Valer Labs</span></div>
-      <div class="sub">100% Lokal &amp; Offline &middot; Kein Abo &middot; ZUGFeRD 2.3 (EN 16931) &amp; XRechnung 3.0</div>
+      <div class="brand"><span class="brand-dot"></span>RECHNUNGTRESOR <span class="sub">by Valer Labs</span></div>
+      <div class="sub">100% Lokal &amp; Offline &middot; Kein Abo &middot; ZUGFeRD 2.3 (EN 16931) &amp; XRechnung 3.0.2</div>
     </div>
-    <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
-      <input id="lic-input" type="text" placeholder="Lizenzschlüssel: RT27-XXXX-XXXX-CCCC" style="width:315px;" />
+    <div id="lic-box" style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+      <input id="lic-input" type="text" placeholder="Lizenzschlüssel eingeben" style="width:295px;" />
       <button class="btn btn-ghost" type="button" onclick="checkLicense()">Prüfen</button>
-      <span id="lic-badge" class="badge badge-demo">DEMO-MODUS (PDF mit Wasserzeichen)</span>
+      <span id="lic-badge" class="badge badge-demo">DEMO-MODUS (mit Wasserzeichen)</span>
     </div>
   </header>
 
@@ -2027,7 +2144,7 @@ _WEB_UI_HTML = """<!DOCTYPE html>
         1. E-Rechnung erstellen
       </button>
       <button id="tab-inspect-btn" class="tab-btn" type="button" onclick="switchTab('inspect')">
-        2. Empfangene E-Rechnung lesen &amp; validieren (kostenlos)
+        2. Empfangene E-Rechnung lesen &amp; prüfen (0 EUR)
       </button>
     </div>
 
@@ -2039,24 +2156,24 @@ _WEB_UI_HTML = """<!DOCTYPE html>
             <label>Ausgabeformat</label>
             <select id="f-format">
               <option value="zugferd">ZUGFeRD 2.3 / EN 16931 Hybrid-PDF (PDF/A-3b)</option>
-              <option value="xrechnung">XRechnung 3.0 (CII XML, B2G / B2B)</option>
+              <option value="xrechnung">XRechnung 3.0.2 (CII XML, B2G / B2B)</option>
             </select>
           </div>
           <div class="field">
             <label>Rechnungsnummer</label>
-            <input id="f-invno" type="text" value="RE-2027-0101" />
+            <input id="f-invno" type="text" value="RE-2027-00142" />
           </div>
           <div class="field">
             <label>Leitweg-ID / Käuferreferenz (BT-10)</label>
-            <input id="f-buyerref" type="text" value="991-00000-54" />
+            <input id="f-buyerref" type="text" value="991-12345-73" />
           </div>
           <div class="field">
-            <label>Rechnungsdatum</label>
-            <input id="f-issuedate" type="date" value="2027-01-15" />
+            <label>Rechnungsdatum (TT.MM.JJJJ)</label>
+            <input id="f-issuedate" type="text" value="05.01.2027" />
           </div>
           <div class="field">
-            <label>Leistungs-/Lieferdatum</label>
-            <input id="f-delivdate" type="date" value="2027-01-14" />
+            <label>Leistungs-/Lieferdatum (TT.MM.JJJJ)</label>
+            <input id="f-delivdate" type="text" value="04.01.2027" />
           </div>
           <div class="field">
             <label>SEPA IBAN &amp; BIC</label>
@@ -2071,33 +2188,34 @@ _WEB_UI_HTML = """<!DOCTYPE html>
       <div class="grid-2">
         <div class="panel">
           <h2>Rechnungssteller (Verkäufer)</h2>
-          <div class="field"><label>Firma</label><input id="s-name" value="Nordwerk Digital GmbH" /></div>
-          <div class="field"><label>Straße &amp; Hausnr.</label><input id="s-street" value="Maximilianstraße 42" /></div>
+          <div class="field"><label>Firma</label><input id="s-name" value="Musterwerk Präzisionstechnik GmbH" /></div>
+          <div class="field"><label>Straße &amp; Hausnr.</label><input id="s-street" value="Industriestraße 42" /></div>
           <div class="grid-2">
-            <div class="field"><label>PLZ</label><input id="s-zip" value="80539" /></div>
+            <div class="field"><label>PLZ</label><input id="s-zip" value="80331" /></div>
             <div class="field"><label>Ort</label><input id="s-city" value="München" /></div>
           </div>
           <div class="grid-2">
-            <div class="field"><label>USt-IdNr.</label><input id="s-vat" value="DE123456789" /></div>
-            <div class="field"><label>Ansprechpartner</label><input id="s-contact" value="Abteilung Faktura" /></div>
+            <div class="field"><label>USt-IdNr. (BT-31)</label><input id="s-vat" value="DE298765432" /></div>
+            <div class="field"><label>Steuernummer (BT-32, optional)</label><input id="s-taxno" value="" placeholder="falls keine USt-IdNr." /></div>
           </div>
           <div class="grid-2">
-            <div class="field"><label>E-Mail (BT-34 / BT-43)</label><input id="s-email" value="rechnung@nordwerk-example.de" /></div>
-            <div class="field"><label>Telefon (BT-42)</label><input id="s-phone" value="+49 89 12345670" /></div>
+            <div class="field"><label>Ansprechpartner</label><input id="s-contact" value="T. Weber" /></div>
+            <div class="field"><label>Telefon (BT-42)</label><input id="s-phone" value="+49 89 5550192" /></div>
           </div>
+          <div class="field"><label>E-Mail (BT-34 / BT-43)</label><input id="s-email" value="buchhaltung@musterwerk-example.de" /></div>
         </div>
 
         <div class="panel">
           <h2>Rechnungsempfänger (Käufer)</h2>
-          <div class="field"><label>Firma</label><input id="b-name" value="Süddeutsche Industrietechnik GmbH" /></div>
-          <div class="field"><label>Straße &amp; Hausnr.</label><input id="b-street" value="Königstraße 18" /></div>
+          <div class="field"><label>Firma</label><input id="b-name" value="Nordlicht Maschinenbau AG" /></div>
+          <div class="field"><label>Straße &amp; Hausnr.</label><input id="b-street" value="Hafenweg 18" /></div>
           <div class="grid-2">
-            <div class="field"><label>PLZ</label><input id="b-zip" value="70173" /></div>
-            <div class="field"><label>Ort</label><input id="b-city" value="Stuttgart" /></div>
+            <div class="field"><label>PLZ</label><input id="b-zip" value="20457" /></div>
+            <div class="field"><label>Ort</label><input id="b-city" value="Hamburg" /></div>
           </div>
           <div class="grid-2">
-            <div class="field"><label>USt-IdNr. (optional)</label><input id="b-vat" value="DE987654321" /></div>
-            <div class="field"><label>E-Mail (BT-49)</label><input id="b-email" value="kreditoren@suedtechnik-example.de" /></div>
+            <div class="field"><label>USt-IdNr. (optional)</label><input id="b-vat" value="DE112233445" /></div>
+            <div class="field"><label>E-Mail (BT-49)</label><input id="b-email" value="eingang@nordlicht-example.de" /></div>
           </div>
         </div>
       </div>
@@ -2112,29 +2230,31 @@ _WEB_UI_HTML = """<!DOCTYPE html>
             <tr>
               <th>Bezeichnung</th>
               <th style="width:95px;">Menge</th>
-              <th style="width:105px;">Einheit</th>
-              <th style="width:130px;">Netto-Preis (EUR)</th>
+              <th style="width:110px;">Einheit</th>
+              <th style="width:140px;">Netto-Preis (EUR)</th>
               <th style="width:105px;">MwSt.</th>
-              <th style="width:60px;"></th>
+              <th style="width:52px;"></th>
             </tr>
           </thead>
           <tbody id="lines-body"></tbody>
         </table>
-        <div style="margin-top:18px;display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:12px;">
-          <span id="create-status" class="sub">Alle Berechnungen erfolgen exakt nach EN 16931 auf Ihrem lokalen PC.</span>
-          <button class="btn" type="button" onclick="generateInvoice()">E-Rechnung lokal erzeugen &amp; herunterladen</button>
+        <div style="margin-top:18px;display:flex;justify-content:space-between;align-items:center;flex-wrap:nowrap;gap:14px;">
+          <span id="create-status" class="status-toast" style="flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">Lokaler EN 16931 Kern bereit · 0 KB Cloud-Upload</span>
+          <button class="btn" type="button" style="margin-left:auto;flex-shrink:0;white-space:nowrap;" onclick="generateInvoice()">E-Rechnung lokal erzeugen &amp; herunterladen</button>
         </div>
       </div>
     </section>
 
     <section id="tab-inspect" class="hidden">
       <div class="panel">
-        <h2>E-Rechnung öffnen &amp; offline prüfen (.pdf oder .xml)</h2>
-        <p class="sub">Unterstützt ZUGFeRD / Factur-X Hybrid-PDFs sowie XRechnung (CII &amp; UBL XML) ohne Cloud-Upload.</p>
-        <div style="display:flex;gap:12px;align-items:center;flex-wrap:wrap;margin:14px 0;">
-          <input id="inspect-file" type="file" accept=".pdf,.xml" />
-          <button class="btn" type="button" onclick="uploadAndInspect(false)">Inhalt auslesen</button>
-          <button class="btn btn-ghost" type="button" onclick="uploadAndInspect(true)">Mit Mustang-CLI validieren</button>
+        <h2>Empfangene E-Rechnung lokal öffnen &amp; prüfen (.pdf / .xml)</h2>
+        <p class="sub">Liest ZUGFeRD 2.3 / Factur-X Hybrid-PDFs sowie XRechnung 3.0.2 XML-Dateien vollständig offline aus.</p>
+        <div style="display:flex;gap:12px;align-items:center;flex-wrap:wrap;margin:16px 0 8px;">
+          <input id="inspect-file" class="file-hidden" type="file" accept=".pdf,.xml" onchange="onFilePicked()" />
+          <label for="inspect-file" class="btn btn-ghost">Datei wählen (.pdf / .xml)</label>
+          <span id="inspect-filename" class="file-pill">Keine Datei ausgewählt</span>
+          <button class="btn" type="button" onclick="uploadAndInspect(false)">Inhalt lokal auslesen</button>
+          <button class="btn btn-ghost" type="button" onclick="uploadAndInspect(true)">EN 16931 Prüfung (Mustang)</button>
         </div>
         <div id="inspect-output"></div>
       </div>
@@ -2142,10 +2262,42 @@ _WEB_UI_HTML = """<!DOCTYPE html>
   </main>
 
   <script>
+    const RT_CSRF_TOKEN = "__RT_CSRF_TOKEN__";
+    const UNIT_DE_MAP = { C62: "Stk.", H87: "Stk.", HUR: "Std.", DAY: "Tag(e)", MON: "Mon.", KGM: "kg", MTR: "m", LTR: "L" };
     const INITIAL_LINES = [
-      { name: "IT-Architekturberatung E-Rechnung Integration", quantity: "8.00", unit_code: "HUR", unit_price_net: "145.00", vat_rate: "19.00" },
-      { name: "Fachhandbuch & Dokumentation Offline-Betrieb", quantity: "3.00", unit_code: "H87", unit_price_net: "40.00", vat_rate: "7.00" }
+      { name: "CNC Aluminiumgehäuse Typ A", quantity: "4", unit_code: "C62", unit_price_net: "185,00", vat_rate: "19.00" },
+      { name: "Kalibrierung und Endprüfung EN-ISO", quantity: "1", unit_code: "C62", unit_price_net: "240,00", vat_rate: "19.00" }
     ];
+
+    function fmtEurDe(val) {
+      const n = parseFloat(String(val || "0").replace(",", "."));
+      if (isNaN(n)) return String(val || "0,00") + " EUR";
+      return n.toLocaleString("de-DE", { minimumFractionDigits: 2, maximumFractionDigits: 2 }) + " EUR";
+    }
+
+    function fmtDateDe(iso) {
+      const m = String(iso || "").match(/^(\\d{4})-(\\d{2})-(\\d{2})$/);
+      return m ? (m[3] + "." + m[2] + "." + m[1]) : String(iso || "-");
+    }
+
+    function toIsoDate(str) {
+      const s = String(str || "").trim();
+      const m = s.match(/^(\\d{2})\\.(\\d{2})\\.(\\d{4})$/);
+      return m ? (m[3] + "-" + m[2] + "-" + m[1]) : s;
+    }
+
+    function escHtml(s) {
+      return String(s || "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+    }
+
+    function onFilePicked() {
+      const inp = document.getElementById("inspect-file");
+      const lbl = document.getElementById("inspect-filename");
+      if (inp && inp.files && inp.files[0]) {
+        lbl.textContent = inp.files[0].name;
+        lbl.style.color = "#F2F3F0";
+      }
+    }
 
     function switchTab(which) {
       document.getElementById("tab-create").classList.toggle("hidden", which !== "create");
@@ -2155,18 +2307,18 @@ _WEB_UI_HTML = """<!DOCTYPE html>
     }
 
     function addLineRow(data) {
-      const d = data || { name: "Beratungsleistung", quantity: "1.00", unit_code: "HUR", unit_price_net: "100.00", vat_rate: "19.00" };
+      const d = data || { name: "Beratungsleistung", quantity: "1", unit_code: "HUR", unit_price_net: "100,00", vat_rate: "19.00" };
       const tr = document.createElement("tr");
       tr.innerHTML =
-        '<td><input class="ln-name" style="width:100%;" value="' + d.name + '" /></td>' +
-        '<td><input class="ln-qty" type="number" step="0.01" style="width:100%;" value="' + d.quantity + '" /></td>' +
+        '<td><input class="ln-name" style="width:100%;" value="' + escHtml(d.name) + '" /></td>' +
+        '<td><input class="ln-qty" type="text" style="width:100%;" value="' + escHtml(d.quantity) + '" /></td>' +
         '<td><select class="ln-unit" style="width:100%;">' +
           '<option value="HUR"' + (d.unit_code === "HUR" ? " selected" : "") + '>Std. (HUR)</option>' +
-          '<option value="H87"' + (d.unit_code === "H87" ? " selected" : "") + '>Stk. (H87)</option>' +
-          '<option value="C62"' + (d.unit_code === "C62" ? " selected" : "") + '>Psch. (C62)</option>' +
+          '<option value="C62"' + (d.unit_code === "C62" ? " selected" : "") + '>Stk. (C62)</option>' +
+          '<option value="H87"' + (d.unit_code === "H87" ? " selected" : "") + '>Psch. (H87)</option>' +
           '<option value="DAY"' + (d.unit_code === "DAY" ? " selected" : "") + '>Tag (DAY)</option>' +
         '</select></td>' +
-        '<td><input class="ln-price" type="number" step="0.01" style="width:100%;" value="' + d.unit_price_net + '" /></td>' +
+        '<td><input class="ln-price" type="text" style="width:100%;" value="' + escHtml(d.unit_price_net) + '" /></td>' +
         '<td><select class="ln-vat" style="width:100%;">' +
           '<option value="19.00"' + (d.vat_rate === "19.00" ? " selected" : "") + '>19 %</option>' +
           '<option value="7.00"' + (d.vat_rate === "7.00" ? " selected" : "") + '>7 %</option>' +
@@ -2182,7 +2334,7 @@ _WEB_UI_HTML = """<!DOCTYPE html>
       const key = document.getElementById("lic-input").value.trim();
       const res = await fetch("/api/verify-license", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json", "X-RT-Token": RT_CSRF_TOKEN },
         body: JSON.stringify({ license_key: key })
       });
       const out = await res.json();
@@ -2192,7 +2344,7 @@ _WEB_UI_HTML = """<!DOCTYPE html>
         badge.textContent = "VOLLVERSION AKTIV (ohne Wasserzeichen)";
       } else {
         badge.className = "badge badge-demo";
-        badge.textContent = "DEMO-MODUS (PDF mit Wasserzeichen)";
+        badge.textContent = "DEMO-MODUS (mit Wasserzeichen)";
       }
     }
 
@@ -2200,9 +2352,9 @@ _WEB_UI_HTML = """<!DOCTYPE html>
       const rows = Array.from(document.querySelectorAll("#lines-body tr"));
       const lines = rows.map(r => ({
         name: r.querySelector(".ln-name").value,
-        quantity: r.querySelector(".ln-qty").value,
+        quantity: String(r.querySelector(".ln-qty").value).replace(",", "."),
         unit_code: r.querySelector(".ln-unit").value,
-        unit_price_net: r.querySelector(".ln-price").value,
+        unit_price_net: String(r.querySelector(".ln-price").value).replace(",", "."),
         vat_rate: r.querySelector(".ln-vat").value
       }));
 
@@ -2212,8 +2364,8 @@ _WEB_UI_HTML = """<!DOCTYPE html>
         invoice: {
           invoice_number: document.getElementById("f-invno").value,
           buyer_reference: document.getElementById("f-buyerref").value,
-          issue_date: document.getElementById("f-issuedate").value,
-          delivery_date: document.getElementById("f-delivdate").value,
+          issue_date: toIsoDate(document.getElementById("f-issuedate").value),
+          delivery_date: toIsoDate(document.getElementById("f-delivdate").value),
           seller_iban: document.getElementById("f-iban").value,
           seller_bic: document.getElementById("f-bic").value,
           seller: {
@@ -2222,6 +2374,7 @@ _WEB_UI_HTML = """<!DOCTYPE html>
             postcode: document.getElementById("s-zip").value,
             city: document.getElementById("s-city").value,
             vat_id: document.getElementById("s-vat").value,
+            tax_number: document.getElementById("s-taxno").value,
             contact_name: document.getElementById("s-contact").value,
             email: document.getElementById("s-email").value,
             phone: document.getElementById("s-phone").value
@@ -2239,10 +2392,11 @@ _WEB_UI_HTML = """<!DOCTYPE html>
       };
 
       const statusEl = document.getElementById("create-status");
+      statusEl.className = "status-toast";
       statusEl.textContent = "Erzeuge E-Rechnung lokal...";
       const res = await fetch("/api/generate", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json", "X-RT-Token": RT_CSRF_TOKEN },
         body: JSON.stringify(payload)
       });
       const data = await res.json();
@@ -2259,14 +2413,18 @@ _WEB_UI_HTML = """<!DOCTYPE html>
       a.download = data.filename;
       a.click();
       URL.revokeObjectURL(url);
-      statusEl.textContent = "Fertig: " + data.filename + " (" + data.mode + ", Brutto " + data.gross_total + " EUR)";
+      const modeLbl = (data.mode === "LICENSED" || data.mode === "PRO")
+        ? "VOLLVERSION ohne Wasserzeichen"
+        : (data.mode === "XRECHNUNG_XML" ? "XRechnung 3.0.2 XML" : "DEMO mit Wasserzeichen");
+      statusEl.className = "status-toast ok";
+      statusEl.textContent = "Lokal gespeichert: " + data.filename + " · " + modeLbl + " · Brutto " + fmtEurDe(data.gross_total);
     }
 
     async function uploadAndInspect(runMustang) {
       const input = document.getElementById("inspect-file");
       const outBox = document.getElementById("inspect-output");
       if (!input.files || !input.files[0]) {
-        outBox.innerHTML = '<p style="color:#8E2418;">Bitte zuerst eine .pdf oder .xml Datei auswählen.</p>';
+        outBox.innerHTML = '<p style="color:#FCA5A5;">Bitte zuerst eine .pdf oder .xml Datei auswählen.</p>';
         return;
       }
       const file = input.files[0];
@@ -2276,14 +2434,61 @@ _WEB_UI_HTML = """<!DOCTYPE html>
       for (let i = 0; i < arr.length; i++) binary += String.fromCharCode(arr[i]);
       const b64 = btoa(binary);
 
-      outBox.innerHTML = "<p>Prüfe Datei lokal...</p>";
+      outBox.innerHTML = '<p class="sub">Lese strukturierte EN 16931 Daten lokal aus...</p>';
       const res = await fetch("/api/inspect", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json", "X-RT-Token": RT_CSRF_TOKEN },
         body: JSON.stringify({ filename: file.name, file_base64: b64, validate: runMustang })
       });
       const data = await res.json();
-      outBox.innerHTML = "<pre>" + JSON.stringify(data, null, 2).replace(/</g, "&lt;") + "</pre>";
+      if (!res.ok || data.error) {
+        outBox.innerHTML = '<p style="color:#FCA5A5;">Fehler: ' + escHtml(data.error || "Lesefehler") + '</p>';
+        return;
+      }
+      const inv = data.invoice || {};
+      const sel = inv.seller || {};
+      const buy = inv.buyer || {};
+      const items = inv.line_items || [];
+      let rowsHtml = "";
+      for (let i = 0; i < items.length; i++) {
+        const it = items[i];
+        rowsHtml += "<tr>" +
+          "<td>" + escHtml(it.name) + "</td>" +
+          "<td>" + escHtml(String(it.quantity || "").replace(".", ",")) + " " + escHtml(UNIT_DE_MAP[it.unit_code] || it.unit_code || "Stk.") + "</td>" +
+          "<td>" + escHtml(fmtEurDe(it.unit_price_net)) + "</td>" +
+          "<td>" + escHtml(String(it.vat_rate || "19").replace(".00", "")) + " %</td>" +
+          "<td><strong>" + escHtml(fmtEurDe(it.line_net_total)) + "</strong></td>" +
+        "</tr>";
+      }
+      outBox.innerHTML =
+        '<div class="inspect-card" id="inspect-summary-card">' +
+          '<div class="inspect-banner">' +
+            '<span>EN 16931 STRUKTUR ERFOLGREICH AUSGELESEN (' + escHtml(inv.container_type || "PDF") + ' · ' + escHtml(inv.embedded_xml_filename || "factur-x.xml") + ')</span>' +
+            '<span>0 KB CLOUD-UPLOAD</span>' +
+          '</div>' +
+          '<div class="inspect-kpis">' +
+            '<div class="inspect-kpi"><div class="inspect-kpi-lbl">Rechnungsnummer</div><div class="inspect-kpi-val">' + escHtml(inv.invoice_number) + '</div></div>' +
+            '<div class="inspect-kpi"><div class="inspect-kpi-lbl">Rechnungsdatum</div><div class="inspect-kpi-val">' + escHtml(fmtDateDe(inv.issue_date)) + '</div></div>' +
+            '<div class="inspect-kpi"><div class="inspect-kpi-lbl">BT-10 Leitweg-ID</div><div class="inspect-kpi-val">' + escHtml(inv.buyer_reference || "-") + '</div></div>' +
+            '<div class="inspect-kpi"><div class="inspect-kpi-lbl">Gesamtbetrag (Brutto)</div><div class="inspect-kpi-val accent">' + escHtml(fmtEurDe(inv.gross_total)) + '</div></div>' +
+          '</div>' +
+          '<div class="inspect-parties">' +
+            '<div class="inspect-party-box">' +
+              '<div class="inspect-party-title">Rechnungssteller (Verkäufer)</div>' +
+              '<div class="inspect-party-name">' + escHtml(sel.name) + '</div>' +
+              '<div class="inspect-party-meta">USt-IdNr.: ' + escHtml(sel.vat_id || "-") + ' · IBAN: ' + escHtml(inv.iban || "-") + '</div>' +
+            '</div>' +
+            '<div class="inspect-party-box">' +
+              '<div class="inspect-party-title">Rechnungsempfänger (Käufer)</div>' +
+              '<div class="inspect-party-name">' + escHtml(buy.name) + '</div>' +
+              '<div class="inspect-party-meta">' + escHtml(buy.postcode || "") + ' ' + escHtml(buy.city || "") + ' · Netto ' + escHtml(fmtEurDe(inv.net_total)) + ' + MwSt. ' + escHtml(fmtEurDe(inv.tax_total)) + '</div>' +
+            '</div>' +
+          '</div>' +
+          '<div class="inspect-lines-wrap">' +
+            '<table><thead><tr><th>Position</th><th>Menge</th><th>Einzelpreis</th><th>MwSt.</th><th>Netto-Betrag</th></tr></thead><tbody>' + rowsHtml + '</tbody></table>' +
+          '</div>' +
+          '<details class="raw-json"><summary>Technische XML/JSON-Rohdaten einblenden</summary><pre>' + escHtml(JSON.stringify(data, null, 2)) + '</pre></details>' +
+        '</div>';
     }
   </script>
 </body>
@@ -2291,17 +2496,49 @@ _WEB_UI_HTML = """<!DOCTYPE html>
 """
 
 
+MAX_BODY_BYTES = 25 * 1024 * 1024
 def run_local_web_ui(
     host: str = "127.0.0.1",
     port: int = 8765,
     java_bin: str = "java",
     mustang_jar: Optional[str] = None,
 ) -> None:
-    """Start the 100% offline local RechnungTresor Web UI bound to 127.0.0.1."""
+    """Start the 100% offline local RechnungTresor Web UI bound strictly to localhost with CSRF & DoS guards."""
+    if host not in ("127.0.0.1", "localhost", "::1"):
+        raise ValueError("Sicherheitsblockade: WebUI darf nur an 127.0.0.1 gebunden werden.")
+
+    session_csrf_token = secrets.token_urlsafe(32)
+    rendered_html = _WEB_UI_HTML.replace("__RT_CSRF_TOKEN__", session_csrf_token).encode("utf-8")
+    allowed_hosts = {f"127.0.0.1:{port}", f"localhost:{port}", f"[::1]:{port}"}
+    allowed_origins = {f"http://127.0.0.1:{port}", f"http://localhost:{port}", f"http://[::1]:{port}"}
 
     class RechnungTresorHandler(BaseHTTPRequestHandler):
         def log_message(self, fmt: str, *args: Any) -> None:
             sys.stdout.write(f"[WebUI] {self.address_string()} - {fmt % args}\n")
+
+        def _send_security_headers(self) -> None:
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("X-Frame-Options", "DENY")
+            self.send_header("Referrer-Policy", "no-referrer")
+            self.send_header(
+                "Content-Security-Policy",
+                "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none';",
+            )
+
+        def _is_trusted_local_request(self, require_csrf: bool = False) -> bool:
+            host_hdr = (self.headers.get("Host") or "").strip().lower()
+            if host_hdr not in allowed_hosts:
+                return False
+            origin = (self.headers.get("Origin") or "").strip().lower()
+            if origin and origin not in allowed_origins:
+                return False
+            if require_csrf:
+                if not hmac.compare_digest(self.headers.get("X-RT-Token", ""), session_csrf_token):
+                    return False
+                ctype = (self.headers.get("Content-Type") or "").lower()
+                if "application/json" not in ctype:
+                    return False
+            return True
 
         def _send_json(self, status: int, payload: Dict[str, Any]) -> None:
             raw = json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8")
@@ -2309,29 +2546,41 @@ def run_local_web_ui(
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Content-Length", str(len(raw)))
             self.send_header("Cache-Control", "no-store")
+            self._send_security_headers()
             self.end_headers()
             self.wfile.write(raw)
 
         def do_GET(self) -> None:
+            if not self._is_trusted_local_request(require_csrf=False):
+                self._send_json(403, {"error": "Ungültiger lokaler Host."})
+                return
             if self.path in ("/", "/index.html"):
-                body = _WEB_UI_HTML.encode("utf-8")
                 self.send_response(200)
                 self.send_header("Content-Type", "text/html; charset=utf-8")
-                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Content-Length", str(len(rendered_html)))
+                self.send_header("Cache-Control", "no-store")
+                self._send_security_headers()
                 self.end_headers()
-                self.wfile.write(body)
+                self.wfile.write(rendered_html)
             else:
                 self._send_json(404, {"error": "Not found"})
 
         def do_POST(self) -> None:
+            if not self._is_trusted_local_request(require_csrf=True):
+                self._send_json(403, {"error": "Ungültige lokale Sitzung (CSRF/Host-Prüfung)."})
+                return
             try:
                 length = int(self.headers.get("Content-Length", "0"))
+                if length <= 0 or length > MAX_BODY_BYTES:
+                    self._send_json(413, {"error": "Anfragegröße unzulässig (max. 25 MB)."})
+                    return
                 req = json.loads(self.rfile.read(length).decode("utf-8"))
             except Exception as exc:
                 self._send_json(400, {"error": f"Ungültiges JSON: {exc}"})
                 return
 
             if self.path == "/api/verify-license":
+                time.sleep(0.15)
                 valid = verify_license_key(str(req.get("license_key", "")))
                 self._send_json(200, {"valid": valid, "mode": "LICENSED" if valid else "DEMO"})
                 return
@@ -2341,16 +2590,23 @@ def run_local_web_ui(
                     inv = InvoiceData.from_dict(req.get("invoice", {}))
                     fmt = str(req.get("format", "zugferd")).lower()
                     lic_key = str(req.get("license_key", ""))
+                    is_licensed = verify_license_key(lic_key)
                     safe_no = re.sub(r"[^A-Za-z0-9_-]", "_", inv.invoice_number) or "Rechnung"
 
                     with tempfile.TemporaryDirectory(prefix="rt_ui_gen_") as tmpdir:
                         if fmt == "xrechnung":
+                            if not is_licensed:
+                                self._send_json(
+                                    403,
+                                    {"error": "XRechnung 3.0.2 XML-Export erfordert einen gültigen Pro-Lizenzschlüssel (49 EUR einmalig)."},
+                                )
+                                return
                             fname = f"{safe_no}_xrechnung_3.0.xml"
                             out_p = os.path.join(tmpdir, fname)
                             meta = generate_xrechnung_xml(inv, out_p)
                             raw_out = Path(out_p).read_bytes()
                             mime = "application/xml"
-                            mode = "XRECHNUNG_XML"
+                            mode = "LICENSED"
                         else:
                             fname = f"{safe_no}_zugferd_2.3.pdf"
                             out_p = os.path.join(tmpdir, fname)
@@ -2358,6 +2614,7 @@ def run_local_web_ui(
                                 inv,
                                 out_p,
                                 license_key=lic_key,
+                                combine_engine="facturx",
                                 mustang_jar=mustang_jar,
                                 java_bin=java_bin,
                             )
@@ -2381,24 +2638,34 @@ def run_local_web_ui(
 
             if self.path == "/api/inspect":
                 try:
-                    fname = os.path.basename(str(req.get("filename", "upload.xml")))
-                    raw = base64.b64decode(str(req.get("file_base64", "")))
+                    raw_name = str(req.get("filename", "upload.xml")).lower()
+                    ext = ".pdf" if raw_name.endswith(".pdf") else ".xml"
+                    raw = base64.b64decode(str(req.get("file_base64", "")), validate=True)
+                    if len(raw) > MAX_BODY_BYTES:
+                        self._send_json(413, {"error": "Datei zu groß (max. 25 MB)."})
+                        return
                     want_val = bool(req.get("validate", False))
 
                     with tempfile.TemporaryDirectory(prefix="rt_ui_insp_") as tmpdir:
-                        fpath = os.path.join(tmpdir, fname)
+                        fpath = os.path.join(tmpdir, f"upload{ext}")
                         Path(fpath).write_bytes(raw)
                         inspected = inspect_einvoice(fpath)
                         result: Dict[str, Any] = {"invoice": inspected}
                         if want_val:
                             if mustang_jar and os.path.isfile(mustang_jar):
-                                result["mustang_validation"] = validate_with_mustang(
-                                    fpath, java_bin=java_bin, mustang_jar=mustang_jar
-                                )
+                                if not _MUSTANG_SEM.acquire(timeout=30):
+                                    self._send_json(429, {"error": "Prüf-Engine ausgelastet, bitte kurz warten."})
+                                    return
+                                try:
+                                    result["mustang_validation"] = validate_with_mustang(
+                                        fpath, java_bin=java_bin, mustang_jar=mustang_jar
+                                    )
+                                finally:
+                                    _MUSTANG_SEM.release()
                             else:
                                 result["mustang_validation"] = {
                                     "valid": None,
-                                    "summary": "Kein --mustang-jar beim Start konfiguriert.",
+                                    "summary": "Lokale Mustang-Prüfkomponente ist in dieser portablen Standard-Edition nicht separat aktiviert.",
                                 }
                     self._send_json(200, result)
                 except Exception as exc:
@@ -2428,8 +2695,7 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--port", type=int, default=8765, help="Bind port for local Web UI (default: 8765).")
     parser.add_argument("--inspect", type=str, default="", help="Inspect an existing .pdf or .xml E-Rechnung.")
     parser.add_argument("--validate", type=str, default="", help="Validate a .pdf or .xml file with Mustang-CLI.")
-    parser.add_argument("--gen-key", nargs=2, metavar=("SEG1", "SEG2"), help="Generate an offline RT27 license key.")
-    parser.add_argument("--verify-key", type=str, default="", help="Verify an offline RT27 license key.")
+    parser.add_argument("--verify-key", type=str, default="", help="Verify an offline Ed25519 RT27 license key.")
     parser.add_argument("--java", type=str, default="java", help="Path to java binary.")
     parser.add_argument("--mustang-jar", type=str, default="", help="Path to Mustang-CLI-2.27.0.jar.")
     return parser.parse_args()
@@ -2437,10 +2703,6 @@ def _parse_args() -> argparse.Namespace:
 
 def main() -> int:
     args = _parse_args()
-
-    if args.gen_key:
-        print(generate_license_key(args.gen_key[0], args.gen_key[1]))
-        return 0
 
     if args.verify_key:
         ok = verify_license_key(args.verify_key)

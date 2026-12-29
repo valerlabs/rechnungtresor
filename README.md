@@ -6,16 +6,16 @@ Lokale Offline-Desktop-Software (Windows 10/11 & macOS) für die deutsche B2B-E-
 - **XRechnung 3.0.2 (KoSIT Schematron BR-DE)**: Reine strukturierte XML-Rechnungen mit `BT-10` Leitweg-ID, SEPA-IBAN (`TypeCode 58`) und Umsatzsteuerkategorien (`S`, `AE`, `E`).
 - **Dauerhaft kostenloser E-Rechnungs-Reader (`0 EUR`)**: Eingehende ZUGFeRD / Factur-X PDFs und CII / UBL XML-Dateien unbegrenzt lokal öffnen und prüfen — **0 KB Cloud-Upload**.
 - **Offiziell geprüft mit Mustang-CLI 2.27.0**: Alle drei Referenzprofile (`ZUGFeRD_DEMO`, `ZUGFeRD_PRO`, `XRechnung_3.0`) erreichen `valid=true, rc=0, errors=0`.
-- **Kein Abo (`49 EUR` einmalig für Pro)**: Offline-Lizenzschlüssel schaltet die wasserzeichenfreie Ausgabe in 1 Sekunde frei.
+- **Kein Abo (`49 EUR` einmalig für Pro)**: Ed25519-signierter Offline-Lizenzschlüssel schaltet die wasserzeichenfreie Ausgabe in 1 Sekunde frei (lokaler Server ausschließlich an `127.0.0.1` mit Session-CSRF, XXE- und Concurrency-Schutz).
 
-## Direkt-Download (v1.0.2 — Windows 64-Bit ohne Python)
+## Direkt-Download (v1.0.3 — Windows 64-Bit ohne Python)
 
 - **Windows 10/11 Portable `.exe` (kein Python erforderlich)**:
-  https://github.com/valerlabs/rechnungtresor/releases/download/v1.0.2/RechnungTresor_Win64_v1.0.2.exe
-  - SHA-256: `d06b521c84b8c2e53d7576e94f5b8076d108efa3bd9f95ec44fc8aeb1ff7dbaf`
+  https://github.com/valerlabs/rechnungtresor/releases/download/v1.0.3/RechnungTresor_Win64_v1.0.3.exe
+  - SHA-256: `4a67f26b691144a5447a88daf95283d03f27dca5d9fec56fc5630f5925d1ba14`
   - Hinweis zu Windows SmartScreen (Erstveröffentlichung ohne kostenpflichtiges EV-Zertifikat): Klicken Sie im blauen Dialog auf **„Weitere Informationen“ -> „Trotzdem ausführen“**, oder prüfen Sie den offenen Quelltext in `rechnungtresor_core.py` bzw. starten Sie das portable ZIP-Paket direkt.
-- **macOS 13+ / Linux / Prüfbare Quell-ZIP (`31 KB`)**:
-  https://github.com/valerlabs/rechnungtresor/releases/download/v1.0.2/rechnungtresor-demo-v1.0.2.zip
+- **macOS 13+ / Linux / Prüfbare Quell-ZIP (`35 KB`)**:
+  https://github.com/valerlabs/rechnungtresor/releases/download/v1.0.3/rechnungtresor-demo-v1.0.3.zip
 - **Verifizierte Referenzdateien (Mustang-CLI 2.27.0, 0 Fehler)**:
   - `demo_zugferd_23.pdf`
   - `pro_xrechnung_30.xml`

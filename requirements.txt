@@ -2,3 +2,4 @@ drafthorse>=2.2.0
 factur-x>=3.4
 PyMuPDF>=1.24.0
 pikepdf>=9.0.0
+cryptography>=42.0.0
