@@ -78,7 +78,7 @@ def main():
     print("  RechnungTresor by Valer Labs (100% Lokal & Offline - Kein Abo)")
     print(f"  Lokale Werkbank aktiv unter: {url}")
     print("  Schliessen Sie dieses Fenster, um das Programm zu beenden.")
-    print("  Website: https://rechnung-valerlabs.vercel.app/")
+    print("  Website: https://rechnung.valerlabs.com/")
     print("  Support: work@valerlabs.com")
     print("=" * 68, flush=True)
 

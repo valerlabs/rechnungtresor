@@ -1,10 +1,16 @@
 @echo off
+setlocal
 cd /d "%~dp0"
 if not exist ".venv\Scripts\python.exe" (
-  python -m venv .venv
-  .venv\Scripts\pip install -q -r requirements.txt
+  python -m venv .venv || goto fail
 )
-echo Starting RechnungTresor Local Offline Workbench on http://127.0.0.1:8765 ...
-start "" "http://127.0.0.1:8765"
-.venv\Scripts\python.exe rechnungtresor_core.py ui --host 127.0.0.1 --port 8765
+if not exist ".venv\rt-104-ready" (
+  .venv\Scripts\python.exe -m pip install -q -r requirements.txt || goto fail
+  type nul > .venv\rt-104-ready
+)
+.venv\Scripts\python.exe launch_rechnungtresor.py || goto fail
+exit /b 0
+:fail
+echo Start fehlgeschlagen. Bitte die Installationsanleitung beachten.
 pause
+exit /b 1

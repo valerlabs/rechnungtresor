@@ -8,17 +8,23 @@ Lokale Offline-Desktop-Software (Windows 10/11 & macOS) für die deutsche B2B-E-
 - **Offiziell geprüft mit Mustang-CLI 2.27.0**: Alle drei Referenzprofile (`ZUGFeRD_DEMO`, `ZUGFeRD_PRO`, `XRechnung_3.0`) erreichen `valid=true, rc=0, errors=0`.
 - **Kein Abo (`49 EUR` einmalig für Pro)**: Ed25519-signierter Offline-Lizenzschlüssel schaltet die wasserzeichenfreie Ausgabe in 1 Sekunde frei (lokaler Server ausschließlich an `127.0.0.1` mit Session-CSRF, XXE- und Concurrency-Schutz).
 
-## Direkt-Download (v1.0.3 — Windows 64-Bit ohne Python)
+## Direkt-Download (v1.0.4 — Windows 64-Bit ohne Python)
 
 - **Windows 10/11 Portable `.exe` (kein Python erforderlich)**:
-  https://github.com/valerlabs/rechnungtresor/releases/download/v1.0.3/RechnungTresor_Win64_v1.0.3.exe
-  - SHA-256: `d39f31970e266e275a1e3913d048cb4686bff4230fdadf7410a712b8af82457d`
-  - Hinweis zu Windows SmartScreen (Erstveröffentlichung ohne kostenpflichtiges EV-Zertifikat): Klicken Sie im blauen Dialog auf **„Weitere Informationen“ -> „Trotzdem ausführen“**, oder prüfen Sie den offenen Quelltext in `rechnungtresor_core.py` bzw. starten Sie das portable ZIP-Paket direkt.
+  https://rechnung.valerlabs.com/go/win/web_other
+  - SHA-256: `39a7fa17f7881fa8c9e04630d71394a7449cc5e2a5efdc8b442050bd68876357`
+  - Die EXE ist nicht signiert. Prüfen Sie vor dem Start die SHA-256-Prüfsumme. Alternativ können Sie den Quellcode verwenden.
 - **macOS 13+ / Linux / Prüfbare Quell-ZIP (`35 KB`)**:
-  https://github.com/valerlabs/rechnungtresor/releases/download/v1.0.3/rechnungtresor-demo-v1.0.3.zip
+  https://rechnung.valerlabs.com/go/zip/web_other
 - **Verifizierte Referenzdateien (Mustang-CLI 2.27.0, 0 Fehler)**:
   - `demo_zugferd_23.pdf`
   - `pro_xrechnung_30.xml`
+
+## Pro kaufen und aktivieren
+
+Wählen Sie in der App „Pro kaufen“ in der Lizenzleiste, beim XML-Export oder nach dem PDF-Export mit Wasserzeichen. Stripe öffnet sich in einem neuen Tab. Dort wird „FactGuard (Valer Labs)“ als Zahlungsempfänger für RechnungTresor Pro angezeigt. Kosten: einmalig 49 €, kein Abo.
+
+Lassen Sie Ihren Entwurf geöffnet. Nach der Zahlungsprüfung erhalten Sie den Lizenzschlüssel per E-Mail. Fügen Sie ihn in der App ein, wählen Sie „Prüfen“ und exportieren Sie die Rechnung erneut. Rechnungsinhalte werden nicht an Stripe gesendet. [Datenschutz](https://rechnung.valerlabs.com/datenschutz.html)
 
 ## Schnellstart aus dem Quellcode (macOS / Linux / Windows)
 

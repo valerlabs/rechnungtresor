@@ -64,7 +64,7 @@ from drafthorse.models.tradelines import LineItem
 
 APP_NAME = "RechnungTresor by Valer Labs"
 _MUSTANG_SEM = threading.Semaphore(2)
-APP_VERSION = "1.0.3"
+APP_VERSION = "1.0.4"
 
 # Asymmetric Ed25519 public key ONLY (32 bytes). Signing private key never leaves the issuer machine.
 _LICENSE_ED25519_PUB_B64 = "J1GDAeWQwYv8SH4STvr/pd00GWC+dsV99z4IFFi0Mao="
@@ -1929,6 +1929,7 @@ _WEB_UI_HTML = """<!DOCTYPE html>
 <html lang="de">
 <head>
   <meta charset="UTF-8" />
+  <meta http-equiv="x-dns-prefetch-control" content="off" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>RechnungTresor | Lokale E-Rechnung Werkbank (ZUGFeRD 2.3 &amp; XRechnung 3.0.2)</title>
   <style>
@@ -2122,19 +2123,87 @@ _WEB_UI_HTML = """<!DOCTYPE html>
       font-size: 12px;
       margin-top: 10px;
     }
-    @media (max-width: 780px) { .grid-2, .grid-3, .inspect-kpis, .inspect-parties { grid-template-columns: 1fr; } }
+    [hidden] { display: none !important; }
+    #lic-box, .key-entry, .line-heading, .export-actions, .export-offer {
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 10px;
+    }
+    #lic-input { width: 218px; }
+    .pro-link {
+      gap: 9px;
+      color: white;
+      background: #ba3b12;
+      text-decoration: none;
+      font-weight: 700;
+      text-align: center;
+      padding: 10px 15px;
+    }
+    .pro-link:hover { background: #a9320d; }
+    .pro-link:focus-visible, .key-jump:focus-visible {
+      outline: 2px solid white;
+      outline-offset: 3px;
+    }
+    .pro-link::after { content: "↗"; font-size: 16px; line-height: 1; }
+    .offer-action { display: grid; gap: 4px; text-align: center; }
+    .line-heading, .export-actions, .export-offer { justify-content: space-between; }
+    .line-heading h2 { margin: 0; }
+    .lines-scroll, .inspect-lines-wrap { overflow-x: auto; }
+    .lines-scroll table { min-width: 745px; }
+    .export-actions { margin-top: 18px; }
+    #create-status { flex: 1 1 365px; min-width: 0; overflow-wrap: anywhere; }
+    .export-offer {
+      margin-top: 12px;
+      padding: 14px 16px;
+      background: var(--surface);
+      border-left: 3px solid var(--signal-text);
+      scroll-margin-bottom: 16px;
+    }
+    .offer-details { flex: 1 1 355px; }
+    .offer-details p { margin: 4px 0 0; font-size: 13px; }
+    .key-jump {
+      color: var(--signal-text);
+      text-decoration: underline;
+      text-underline-offset: 3px;
+      cursor: pointer;
+      background: none;
+      font: inherit;
+      padding: 0;
+      border: 0;
+    }
+    .grid-2 > *, .grid-3 > *, .field input, .field select, .key-entry { min-width: 0; }
+    @media (max-width: 780px) {
+      .grid-2, .grid-3, .inspect-kpis, .inspect-parties { grid-template-columns: minmax(0, 1fr); }
+      header { padding: 14px 16px; }
+      main { padding: 0 12px 32px; margin-top: 14px; }
+      .panel { padding: 14px; }
+      .tabs { flex-direction: column; gap: 6px; }
+      #lic-box, .key-entry, .export-actions .btn, .offer-action { width: 100%; }
+      #lic-input { width: auto; flex: 1; }
+      .file-pill { min-width: 0; overflow-wrap: anywhere; }
+      .export-actions .btn { min-height: 44px; }
+    }
   </style>
 </head>
 <body>
   <header>
     <div>
       <div class="brand"><span class="brand-dot"></span>RECHNUNGTRESOR <span class="sub">by Valer Labs</span></div>
-      <div class="sub">100% Lokal &amp; Offline &middot; Kein Abo &middot; ZUGFeRD 2.3 (EN 16931) &amp; XRechnung 3.0.2</div>
+      <div class="sub">ZUGFeRD 2.3 &amp; XRechnung 3.0.2 · Rechnungsdaten bleiben lokal</div>
     </div>
-    <div id="lic-box" style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
-      <input id="lic-input" type="text" placeholder="Lizenzschlüssel eingeben" style="width:295px;" />
-      <button class="btn btn-ghost" type="button" onclick="checkLicense()">Prüfen</button>
-      <span id="lic-badge" class="badge badge-demo">DEMO-MODUS (mit Wasserzeichen)</span>
+    <div id="lic-box">
+      <div class="key-entry">
+        <input id="lic-input" type="text" placeholder="Lizenzschlüssel eingeben" aria-label="Lizenzschlüssel" autocomplete="off" spellcheck="false" />
+        <button class="btn btn-ghost" type="button" onclick="checkLicense()">Prüfen</button>
+      </div>
+      <span id="lic-badge" class="badge badge-demo" role="status">DEMO-MODUS (mit Wasserzeichen)</span>
+      <div class="offer-action" id="header-offer">
+        <a class="btn pro-link" id="buy-header" href="https://rechnung.valerlabs.com/go/buy/app_header"
+           target="_blank" rel="noopener noreferrer" referrerpolicy="no-referrer"
+           title="Online kaufen – öffnet einen neuen Tab">Pro kaufen · einmalig 49&nbsp;€</a>
+        <span class="sub">Kein Abo · Schlüssel per E-Mail</span>
+      </div>
     </div>
   </header>
 
@@ -2221,10 +2290,11 @@ _WEB_UI_HTML = """<!DOCTYPE html>
       </div>
 
       <div class="panel">
-        <div style="display:flex;justify-content:space-between;align-items:center;">
+        <div class="line-heading">
           <h2>Rechnungspositionen</h2>
           <button class="btn btn-ghost" type="button" onclick="addLineRow()">+ Position hinzufügen</button>
         </div>
+        <div class="lines-scroll">
         <table>
           <thead>
             <tr>
@@ -2238,9 +2308,26 @@ _WEB_UI_HTML = """<!DOCTYPE html>
           </thead>
           <tbody id="lines-body"></tbody>
         </table>
-        <div style="margin-top:18px;display:flex;justify-content:space-between;align-items:center;flex-wrap:nowrap;gap:14px;">
-          <span id="create-status" class="status-toast" style="flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">Lokaler EN 16931 Kern bereit · 0 KB Cloud-Upload</span>
-          <button class="btn" type="button" style="margin-left:auto;flex-shrink:0;white-space:nowrap;" onclick="generateInvoice()">E-Rechnung lokal erzeugen &amp; herunterladen</button>
+        </div>
+        <div class="export-actions">
+          <span id="create-status" class="status-toast" role="status">Lokaler EN 16931 Kern bereit · 0 KB Cloud-Upload</span>
+          <button class="btn" type="button" onclick="generateInvoice()">E-Rechnung lokal erzeugen &amp; herunterladen</button>
+        </div>
+        <div class="export-offer" id="export-offer" hidden>
+          <div class="offer-details">
+            <strong id="offer-heading"></strong>
+            <p>Nach der Zahlung erhalten Sie den Lizenzschlüssel per E-Mail.
+              <button class="key-jump" type="button" onclick="document.getElementById('lic-input').focus()">Schlüssel eingeben</button>,
+              prüfen und erneut exportieren.</p>
+            <p class="sub">Der Kauf öffnet sich in einem neuen Tab. Ihr Entwurf bleibt hier im offenen Fenster.</p>
+          </div>
+          <div class="offer-action">
+            <a class="btn pro-link" id="buy-xml" href="https://rechnung.valerlabs.com/go/buy/app_xml"
+               target="_blank" rel="noopener noreferrer" referrerpolicy="no-referrer" hidden>Pro kaufen · einmalig 49&nbsp;€</a>
+            <a class="btn pro-link" id="buy-pdf" href="https://rechnung.valerlabs.com/go/buy/app_pdf"
+               target="_blank" rel="noopener noreferrer" referrerpolicy="no-referrer" hidden>Pro kaufen · einmalig 49&nbsp;€</a>
+            <span class="sub">Kein Abo · Ihr Entwurf bleibt lokal</span>
+          </div>
         </div>
       </div>
     </section>
@@ -2330,22 +2417,48 @@ _WEB_UI_HTML = """<!DOCTYPE html>
 
     INITIAL_LINES.forEach(addLineRow);
 
+    const licenseInput = document.getElementById("lic-input");
+    const exportOffer = document.getElementById("export-offer");
+
+    function setExportOffer(kind) {
+      document.getElementById("buy-xml").hidden = kind !== "xml";
+      document.getElementById("buy-pdf").hidden = kind !== "pdf";
+      exportOffer.hidden = !kind;
+      if (!kind) return;
+      document.getElementById("offer-heading").textContent = kind === "xml"
+        ? "Mit Pro können Sie Ihre XRechnung als XML-Datei exportieren."
+        : "Mit Pro erstellen Sie diese ZUGFeRD-Rechnung ohne Wasserzeichen.";
+      exportOffer.scrollIntoView({ block: "nearest" });
+    }
+
+    function updateLicenseUI(valid) {
+      const badge = document.getElementById("lic-badge");
+      badge.className = valid ? "badge badge-ok" : "badge badge-demo";
+      badge.textContent = valid ? "VOLLVERSION AKTIV (ohne Wasserzeichen)" : "DEMO-MODUS (mit Wasserzeichen)";
+      document.getElementById("header-offer").hidden = valid;
+      if (valid && !exportOffer.hidden) {
+        setExportOffer(null);
+        const status = document.getElementById("create-status");
+        status.className = "status-toast ok";
+        status.textContent = "Pro ist aktiv. Sie können Ihre Rechnung jetzt erneut exportieren.";
+      }
+    }
+
+    licenseInput.addEventListener("input", () => updateLicenseUI(false));
+    licenseInput.addEventListener("keydown", e => {
+      if (e.key === "Enter") checkLicense();
+    });
+
     async function checkLicense() {
-      const key = document.getElementById("lic-input").value.trim();
+      const key = licenseInput.value.trim();
       const res = await fetch("/api/verify-license", {
         method: "POST",
         headers: { "Content-Type": "application/json", "X-RT-Token": RT_CSRF_TOKEN },
         body: JSON.stringify({ license_key: key })
       });
       const out = await res.json();
-      const badge = document.getElementById("lic-badge");
-      if (out.valid) {
-        badge.className = "badge badge-ok";
-        badge.textContent = "VOLLVERSION AKTIV (ohne Wasserzeichen)";
-      } else {
-        badge.className = "badge badge-demo";
-        badge.textContent = "DEMO-MODUS (mit Wasserzeichen)";
-      }
+      if (licenseInput.value.trim() !== key) return;
+      updateLicenseUI(res.ok && out.valid === true);
     }
 
     async function generateInvoice() {
@@ -2392,6 +2505,7 @@ _WEB_UI_HTML = """<!DOCTYPE html>
       };
 
       const statusEl = document.getElementById("create-status");
+      setExportOffer(null);
       statusEl.className = "status-toast";
       statusEl.textContent = "Erzeuge E-Rechnung lokal...";
       const res = await fetch("/api/generate", {
@@ -2401,6 +2515,16 @@ _WEB_UI_HTML = """<!DOCTYPE html>
       });
       const data = await res.json();
       if (!res.ok || data.error) {
+        if (res.status === 403 && data.code === "PRO_REQUIRED" && payload.format === "xrechnung") {
+          if (licenseInput.value.trim() !== payload.license_key) {
+            statusEl.textContent = "Lizenzschlüssel geändert. Bitte erneut exportieren.";
+            return;
+          }
+          updateLicenseUI(false);
+          statusEl.textContent = "Für den XML-Export benötigen Sie eine Pro-Lizenz.";
+          setExportOffer("xml");
+          return;
+        }
         statusEl.textContent = "Fehler: " + (data.error || "Unbekannter Fehler");
         return;
       }
@@ -2418,6 +2542,13 @@ _WEB_UI_HTML = """<!DOCTYPE html>
         : (data.mode === "XRECHNUNG_XML" ? "XRechnung 3.0.2 XML" : "DEMO mit Wasserzeichen");
       statusEl.className = "status-toast ok";
       statusEl.textContent = "Lokal gespeichert: " + data.filename + " · " + modeLbl + " · Brutto " + fmtEurDe(data.gross_total);
+      if (licenseInput.value.trim() !== payload.license_key) return;
+      if (data.mode === "DEMO" && payload.format === "zugferd") {
+        updateLicenseUI(false);
+        setExportOffer("pdf");
+      } else if (data.mode === "LICENSED" || data.mode === "PRO") {
+        updateLicenseUI(true);
+      }
     }
 
     async function uploadAndInspect(runMustang) {
@@ -2517,6 +2648,7 @@ def run_local_web_ui(
             sys.stdout.write(f"[WebUI] {self.address_string()} - {fmt % args}\n")
 
         def _send_security_headers(self) -> None:
+            self.send_header("X-DNS-Prefetch-Control", "off")
             self.send_header("X-Content-Type-Options", "nosniff")
             self.send_header("X-Frame-Options", "DENY")
             self.send_header("Referrer-Policy", "no-referrer")
@@ -2598,7 +2730,7 @@ def run_local_web_ui(
                             if not is_licensed:
                                 self._send_json(
                                     403,
-                                    {"error": "XRechnung 3.0.2 XML-Export erfordert einen gültigen Pro-Lizenzschlüssel (49 EUR einmalig)."},
+                                    {"code": "PRO_REQUIRED", "error": "XRechnung 3.0.2 XML-Export erfordert einen gültigen Pro-Lizenzschlüssel (49 EUR einmalig)."},
                                 )
                                 return
                             fname = f"{safe_no}_xrechnung_3.0.xml"
